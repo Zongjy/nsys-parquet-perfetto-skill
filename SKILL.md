@@ -1,6 +1,6 @@
 ---
 name: nsys-parquet-perfetto-skill
-description: Export NVIDIA Nsight Systems `.nsys-rep` or `.qdrep` reports to native Nsight Parquet tables, then use the published Rust and Apache DataFusion converter to create Perfetto/Chrome Trace JSON and aligned event Parquet. Use when Codex needs a fast, SQLite-free conversion of Nsight CUDA kernel, H2D/D2H/D2D memcpy, CUDA Runtime launch, and NVTX timelines; CPU-API-to-GPU flows; Perfetto-compatible JSON without tokenizer failures; process-aware multi-device tracks; or outputs under `$HOME/.nsys-workspace/REPORT_NAME/`.
+description: Export NVIDIA Nsight Systems `.nsys-rep` or `.qdrep` reports to native Nsight Parquet tables, then use the published Rust and Apache DataFusion converter to create Perfetto/Chrome Trace JSON and aligned event Parquet. Use when Codex needs a fast, SQLite-free conversion of Nsight CUDA kernel, H2D/D2H/D2D memcpy, CUDA Runtime launch, and NVTX timelines; CPU-API-to-GPU flows; merge-safe report-scoped flows; Perfetto-compatible JSON without tokenizer or Trace Health errors; process-aware multi-device tracks; or outputs under `$HOME/.nsys-workspace/REPORT_NAME/`.
 ---
 
 # Nsight Parquet to Perfetto
@@ -41,7 +41,10 @@ The script performs all required steps:
    a Tokio multi-thread runtime with eight worker threads. The skill contains
    no Rust source code and Cargo artifacts are cached outside the skill. Set
    `NSYS2PERFETTO_VERSION` only when a reproducible historical version is
-   needed.
+   needed. Require converter `0.2.2` or newer by default because earlier
+   versions can produce invalid overlapping slices, crossing projected-NVTX
+   stacks, and report-local flow IDs. An explicitly pinned historical version
+   is allowed with a warning.
 5. Discover `StringIds`, CUDA kernel, CUDA memcpy, CUDA Runtime, and NVTX
    Parquet tables independently, then read the tables that exist through
    DataFusion. Missing timeline categories are skipped; missing `StringIds`
@@ -70,16 +73,24 @@ The script performs all required steps:
    Usage. Discover any number of devices dynamically; when a PID has no GPU
    activity of its own, project it to all devices observed in the trace instead
    of creating `Device -1`. Emit both NVTX kinds as ordered `B`/`E` stacks so
-   Perfetto preserves their push/pop parent-child hierarchy. Use extra lanes
-   only for overlapping CUDA API complete events. Within every device, group
-   equal source thread IDs and order each group as NVTX Kernel, NVTX Thread,
-   then CUDA API. Do not connect consecutive kernels on a stream.
+   Perfetto preserves their push/pop parent-child hierarchy. Use the minimum
+   number of adjacent lanes for overlapping CUDA API and raw CUPTI complete
+   events. Keep nested projected NVTX ranges on one stack and move only
+   partially crossing kernel envelopes to an adjacent NVTX Kernel lane. Within
+   every device, group equal source thread IDs and order each group as NVTX
+   Kernel, NVTX Thread, then CUDA API. Do not connect consecutive kernels on a
+   stream. Namespace numeric flow IDs by report name so distinct converted
+   reports can be merged without duplicate flow starts.
 8. Add detailed H2D, D2H, and D2D slices and API-to-copy flows, then write
    aligned events as Parquet. Have the Rust converter stream the Perfetto JSON
    directly through its gzip encoder so no uncompressed JSON is materialized;
    the shell script only validates the completed gzip stream.
 9. Validate gzip integrity and, when `jq` is installed, validate that the
-   decompressed JSON is a non-empty array.
+   decompressed JSON is a non-empty array. When `PERFETTO_TRACE_PROCESSOR`
+   points to an executable, or `trace_processor_shell`/`trace_processor` is in
+   `PATH`, import the completed trace and fail on every nonzero Perfetto
+   `error` or `data_loss` statistic. Otherwise report that authoritative Trace
+   Health validation was skipped; never silently claim it passed.
 
 ## Output layout
 
@@ -109,7 +120,8 @@ After conversion, report:
 - Rust converter summary counts for kernels, linked CUDA API launches, stream
   and Core launch dependencies, captured CUDA synchronization APIs, memcpy
   directions, stream copy links, PCIe projection links, CPU NVTX, projected
-  NVTX, JSON events, and Parquet rows;
+  NVTX, additional stream/projected-NVTX lanes, JSON events, and Parquet rows;
+- Perfetto Trace Health validation status (`passed` or explicitly `skipped`);
 - exact JSON and Parquet paths;
 - output sizes.
 

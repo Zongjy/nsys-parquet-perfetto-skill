@@ -55,7 +55,9 @@ Parquet output. The JSON contains:
   combined H2D/D2H occupancy and on `GPU Copy D2D` for device copies;
 - `cat = nvtx` CPU NVTX push/pop ranges emitted as ordered `B`/`E` events;
 - `cat = nvtx-kernel` NVTX ranges projected to associated kernels, also emitted
-  as ordered `B`/`E` events so Perfetto retains parent-child depth;
+  as ordered `B`/`E` events so Perfetto retains parent-child depth; partially
+  crossing kernel envelopes use adjacent lanes because they cannot share one
+  begin/end stack;
 - `cat = cuda_launch_dependency` numeric-ID `s`/`f` flows from the CPU launch
   slice to the corresponding GPU kernel;
 - `cat = cuda_core_launch_dependency` numeric-ID `s`/`f` flows from the CPU
@@ -74,15 +76,21 @@ Chrome JSON uses numeric process/thread IDs and metadata events to create:
 - `CUDA Device N / Source PID P` process tracks; there is no separate CUDA Host
   Process;
 - `CUDA HW Context C / Stream S` child tracks containing the actual CUPTI
-  kernel and memcpy execution intervals;
+  kernel and memcpy execution intervals; rare overlapping complete events use
+  adjacent `/ Lane N` tracks without changing or dropping their timestamps;
 - `CUDA Core Timeline` kernel-only device tracks, ordered above all copy and
   stream tracks;
 - `PCIe Usage` and `GPU Copy D2D` device-level occupancy tracks;
 - `NVTX Kernel T`, `CUDA API T / Lane L`, and `NVTX Thread T` child tracks under
-  the matching device. NVTX nesting is represented on one stack track per
-  source thread; extra adjacent lanes are used only for overlapping CUDA APIs.
+  the matching device. CPU NVTX nesting remains on one stack per source thread;
+  projected NVTX uses an extra adjacent lane only for partially crossing kernel
+  envelopes, and CUDA APIs use adjacent lanes for overlapping complete events.
   Equal thread IDs are adjacent and ordered `NVTX Kernel`, `NVTX Thread`, then
   `CUDA API`.
+
+Numeric flow IDs include a stable report-name namespace. Distinct report names
+therefore do not restart every flow category at the same local ID when their
+JSON arrays are merged.
 
 Selecting either a CUDA API launch slice, its original GPU slice, or its
 device-level Core/PCIe projection in Perfetto shows the corresponding launch

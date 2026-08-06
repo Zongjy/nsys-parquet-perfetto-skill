@@ -1,10 +1,12 @@
 # Output schema
 
 All input timeline tables are optional independently. The corresponding output
-categories are omitted when a kernel, Runtime, memcpy, or NVTX table is absent.
-When `StringIds.parquet` is absent, kernel and Runtime names use stable numeric
-fallbacks. A report containing only Runtime events is exported on an unknown
-device track; an entirely eventless export is rejected.
+categories are omitted when a kernel, Runtime, memcpy, NVTX, or GPU Metrics
+table is absent. `GPU_METRICS` and `TARGET_INFO_GPU_METRICS` form one optional
+pair and are joined on `(typeId, metricId)`. When `StringIds.parquet` is absent,
+kernel and Runtime names use stable numeric fallbacks. Reports containing only
+Runtime events or only GPU Metrics are valid; an entirely eventless export is
+rejected.
 
 ## Event Parquet
 
@@ -14,7 +16,8 @@ CUDA memcpy events:
 
 - `report`: report basename.
 - `event_type`: `cuda_api`, `cuda_kernel`, `cuda_memcpy_h2d`,
-  `cuda_memcpy_d2h`, `cuda_memcpy_d2d`, `nvtx`, or `nvtx_kernel`.
+  `cuda_memcpy_d2h`, `cuda_memcpy_d2d`, `nvtx`, `nvtx_kernel`, or
+  `gpu_metric`.
 - `cat`, `name`, `ph`: Perfetto trace-event fields.
 - `ts_us`, `dur_us`: microseconds relative to the first included event.
 - `aligned_ts_us`: microseconds relative to the first
@@ -28,6 +31,9 @@ CUDA memcpy events:
 - `stream_id`, `correlation_id`, `stream_sequence`: CUDA linkage fields.
 - `depends_on_event_id`, `dependency_type`: reserved and null; consecutive
   kernels on a stream are not linked.
+- `device_id`: CUDA device for CUDA and GPU metric rows.
+- `metric_id`, `metric_value`, `metric_unit`: populated for `gpu_metric` rows;
+  values remain the raw integers exported by Nsight.
 
 ## Dependency Parquet
 
@@ -66,7 +72,10 @@ Parquet output. The JSON contains:
   slice to the corresponding original GPU copy interval;
 - `cat = pcie_usage_dependency` numeric-ID `s`/`f` flows from the CPU API slice
   to the corresponding H2D/D2H `PCIe Usage` projection. D2D copies do not use
-  this category.
+  this category;
+- `cat = gpu_metrics` counter (`ph = C`) events using definitive names from
+  `TARGET_INFO_GPU_METRICS`. These are device-wide samples, not PID- or
+  context-attributed measurements.
 
 Optional fields are omitted when absent. In particular, flow events never emit
 `"dur": null`, which Perfetto counts as `json_tokenizer_failure`.
@@ -81,6 +90,9 @@ Chrome JSON uses numeric process/thread IDs and metadata events to create:
 - `CUDA Core Timeline` kernel-only device tracks, ordered above all copy and
   stream tracks;
 - `PCIe Usage` and `GPU Copy D2D` device-level occupancy tracks;
+- `GPU Metrics / CUDA Device N (device-wide)` processes containing SM, Tensor,
+  DRAM, PCIe, clock, and other counter tracks present in the selected Nsight
+  metric set;
 - `NVTX Kernel T`, `CUDA API T / Lane L`, and `NVTX Thread T` child tracks under
   the matching device. CPU NVTX nesting remains on one stack per source thread;
   projected NVTX uses an extra adjacent lane only for partially crossing kernel

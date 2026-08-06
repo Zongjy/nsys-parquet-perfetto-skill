@@ -1,6 +1,6 @@
 ---
 name: nsys-parquet-perfetto-skill
-description: Export NVIDIA Nsight Systems `.nsys-rep` or `.qdrep` reports to native Nsight Parquet tables, then use the published Rust and Apache DataFusion converter to create Perfetto/Chrome Trace JSON and aligned event Parquet. Use when Codex needs a fast, SQLite-free conversion of Nsight CUDA kernel, H2D/D2H/D2D memcpy, CUDA Runtime launch, and NVTX timelines; CPU-API-to-GPU flows; merge-safe report-scoped flows; Perfetto-compatible JSON without tokenizer or Trace Health errors; process-aware multi-device tracks; or outputs under `$HOME/.nsys-workspace/REPORT_NAME/`.
+description: Export NVIDIA Nsight Systems `.nsys-rep` or `.qdrep` reports to native Nsight Parquet tables, then use the Rust and Apache DataFusion converter to create Perfetto/Chrome Trace JSON and aligned event Parquet. Use when Codex needs a fast, SQLite-free conversion of Nsight CUDA kernel, H2D/D2H/D2D memcpy, CUDA Runtime, NVTX, or GPU Metrics timelines; device-wide SM/Tensor/DRAM counter tracks; CPU-API-to-GPU flows; Perfetto-compatible output without Trace Health errors; process-aware multi-device tracks; or outputs under `$HOME/.nsys-workspace/REPORT_NAME/`.
 ---
 
 # Nsight Parquet to Perfetto
@@ -35,21 +35,20 @@ The script performs all required steps:
    system-wide alternative.
 3. Export every report with `nsys export --type=parquetdir
    --ts-normalize=true`.
-4. Query crates.io for the latest stable `nsys2perfetto-datafusion` version,
-   fetch it when it is not already in Cargo's registry cache, then execute it
-   with `cargo run --locked --release --manifest-path ...`. The converter uses
-   a Tokio multi-thread runtime with eight worker threads. The skill contains
-   no Rust source code and Cargo artifacts are cached outside the skill. Set
-   `NSYS2PERFETTO_VERSION` only when a reproducible historical version is
-   needed. Require converter `0.2.2` or newer by default because earlier
-   versions can produce invalid overlapping slices, crossing projected-NVTX
-   stacks, and report-local flow IDs. An explicitly pinned historical version
-   is allowed with a warning.
-5. Discover `StringIds`, CUDA kernel, CUDA memcpy, CUDA Runtime, and NVTX
-   Parquet tables independently, then read the tables that exist through
-   DataFusion. Missing timeline categories are skipped; missing `StringIds`
-   uses stable numeric fallback names. Fail only when no available table can
-   produce any timeline event.
+4. Prefer the updated local converter at
+   `${NSYS2PERFETTO_SOURCE:-$HOME/nsys2perfetto-datafusion}` when its
+   `Cargo.toml` exists; otherwise query crates.io for the latest stable
+   `nsys2perfetto-datafusion`. Execute it with `cargo run --locked --release
+   --manifest-path ...`. Set `NSYS2PERFETTO_SOURCE` for another development
+   checkout or `NSYS2PERFETTO_VERSION` for a reproducible historical crate.
+   Require converter `0.3.0` or newer by default for GPU Metrics support. An
+   explicitly selected older converter is allowed with a warning.
+5. Discover `StringIds`, CUDA kernel, CUDA memcpy, CUDA Runtime, NVTX,
+   `GPU_METRICS`, and `TARGET_INFO_GPU_METRICS` Parquet tables. Read available
+   categories through DataFusion. Treat the two GPU Metrics tables as a pair
+   and join them on `(typeId, metricId)` so multi-GPU samples cannot cross.
+   Missing timeline categories are skipped; missing `StringIds` uses stable
+   numeric fallback names. A metrics-only report is valid.
 6. Keep NVTX push/pop ranges (`eventType = 59`), map process IDs to devices,
    and project NVTX ranges to kernels through Runtime overlap and
    `correlationId`, matching `nsys2json`.
@@ -81,12 +80,16 @@ The script performs all required steps:
    Kernel, NVTX Thread, then CUDA API. Do not connect consecutive kernels on a
    stream. Namespace numeric flow IDs by report name so distinct converted
    reports can be merged without duplicate flow starts.
-8. Add detailed H2D, D2H, and D2D slices and API-to-copy flows, then write
-   aligned events as Parquet. Have the Rust converter stream the Perfetto JSON
-   directly through its gzip encoder so no uncompressed JSON is materialized;
-   the shell script only validates the completed gzip stream.
+8. Emit each GPU metric as a Perfetto `C` counter under a separate
+   `GPU Metrics / CUDA Device N (device-wide)` process. Preserve raw integer
+   values and definitive Nsight metric names; do not attribute device-wide
+   samples to a CUDA PID or context. Add `gpu_metric` rows and explicit device,
+   metric, value, and unit columns to aligned event Parquet. Also add detailed
+   H2D, D2H, and D2D slices and API-to-copy flows. Stream Perfetto JSON directly
+   through gzip so no uncompressed JSON is materialized.
 9. Validate gzip integrity and, when `jq` is installed, validate that the
-   decompressed JSON is a non-empty array. When `PERFETTO_TRACE_PROCESSOR`
+   decompressed JSON is a non-empty array and that reports with GPU Metrics
+   contain `gpu_metrics` counter events. When `PERFETTO_TRACE_PROCESSOR`
    points to an executable, or `trace_processor_shell`/`trace_processor` is in
    `PATH`, import the completed trace and fail on every nonzero Perfetto
    `error` or `data_loss` statistic. Otherwise report that authoritative Trace
@@ -120,7 +123,8 @@ After conversion, report:
 - Rust converter summary counts for kernels, linked CUDA API launches, stream
   and Core launch dependencies, captured CUDA synchronization APIs, memcpy
   directions, stream copy links, PCIe projection links, CPU NVTX, projected
-  NVTX, additional stream/projected-NVTX lanes, JSON events, and Parquet rows;
+  NVTX, GPU metric devices/series/samples, additional stream/projected-NVTX
+  lanes, JSON events, and Parquet rows;
 - Perfetto Trace Health validation status (`passed` or explicitly `skipped`);
 - exact JSON and Parquet paths;
 - output sizes.

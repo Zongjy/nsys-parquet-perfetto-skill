@@ -15,7 +15,7 @@ fi
 output_root=${NSYS_WORKSPACE_ROOT:-$HOME/.nsys-workspace}
 cache_root=${XDG_CACHE_HOME:-$HOME/.cache}/nsys-parquet-perfetto-skill
 converter_crate=nsys2perfetto-datafusion
-minimum_converter_version=0.2.2
+minimum_converter_version=0.3.0
 cargo_registry_root=${CARGO_HOME:-$HOME/.cargo}/registry/src
 export CARGO_TARGET_DIR="$cache_root/target"
 
@@ -57,36 +57,55 @@ validate_perfetto_health() {
   echo "Perfetto Trace Health: passed (0 error/data-loss indicators)"
 }
 
-converter_spec=$converter_crate
-if [[ -n ${NSYS2PERFETTO_VERSION:-} ]]; then
-  converter_spec="$converter_crate@$NSYS2PERFETTO_VERSION"
-fi
-if ! converter_info=$(cargo info "$converter_spec"); then
-  echo "Error: failed to query $converter_spec from crates.io." >&2
+project_dir=
+converter_origin=
+local_source=${NSYS2PERFETTO_SOURCE:-$HOME/nsys2perfetto-datafusion}
+if [[ -n ${NSYS2PERFETTO_SOURCE:-} && -n ${NSYS2PERFETTO_VERSION:-} ]]; then
+  echo "Error: set only one of NSYS2PERFETTO_SOURCE and NSYS2PERFETTO_VERSION." >&2
   exit 1
+elif [[ -n ${NSYS2PERFETTO_SOURCE:-} && ! -f "$local_source/Cargo.toml" ]]; then
+  echo "Error: NSYS2PERFETTO_SOURCE has no Cargo.toml: $local_source" >&2
+  exit 1
+elif [[ -f "$local_source/Cargo.toml" && -z ${NSYS2PERFETTO_VERSION:-} ]]; then
+  project_dir=$(realpath "$local_source")
+  converter_version=$(awk -F '"' '/^version = "/ { print $2; exit }' "$project_dir/Cargo.toml")
+  converter_origin="local source $project_dir"
+else
+  converter_spec=$converter_crate
+  if [[ -n ${NSYS2PERFETTO_VERSION:-} ]]; then
+    converter_spec="$converter_crate@$NSYS2PERFETTO_VERSION"
+  fi
+  if ! converter_info=$(cargo info "$converter_spec"); then
+    echo "Error: failed to query $converter_spec from crates.io." >&2
+    exit 1
+  fi
+  converter_version=$(awk '/^version: / { print $2; exit }' <<<"$converter_info")
+  converter_origin=crates.io
 fi
-converter_version=$(awk '/^version: / { print $2; exit }' <<<"$converter_info")
 if [[ -z "$converter_version" ]]; then
-  echo "Error: crates.io metadata did not report a version for $converter_spec." >&2
+  echo "Error: converter metadata did not report a version." >&2
   exit 1
 fi
 if [[ $(printf '%s\n' "$minimum_converter_version" "$converter_version" | sort -V | head -n 1) != "$minimum_converter_version" ]]; then
-  if [[ -n ${NSYS2PERFETTO_VERSION:-} ]]; then
-    echo "Warning: explicitly selected converter v$converter_version predates the v$minimum_converter_version Trace Health fixes." >&2
+  if [[ -n ${NSYS2PERFETTO_VERSION:-} || -n ${NSYS2PERFETTO_SOURCE:-} ]]; then
+    echo "Warning: explicitly selected converter v$converter_version predates the v$minimum_converter_version GPU Metrics support." >&2
   else
-    echo "Error: latest converter v$converter_version predates the required v$minimum_converter_version Trace Health fixes." >&2
+    echo "Error: converter v$converter_version from $converter_origin predates required v$minimum_converter_version GPU Metrics support." >&2
+    echo "Set NSYS2PERFETTO_SOURCE to an updated local checkout." >&2
     exit 1
   fi
 fi
 
-project_dir=$(find "$cargo_registry_root" -mindepth 2 -maxdepth 2 -type d \
-  -name "$converter_crate-$converter_version" -print -quit 2>/dev/null || true)
 if [[ -z "$project_dir" ]]; then
-  cargo info "$converter_crate@$converter_version" >/dev/null
   project_dir=$(find "$cargo_registry_root" -mindepth 2 -maxdepth 2 -type d \
     -name "$converter_crate-$converter_version" -print -quit 2>/dev/null || true)
+  if [[ -z "$project_dir" ]]; then
+    cargo info "$converter_crate@$converter_version" >/dev/null
+    project_dir=$(find "$cargo_registry_root" -mindepth 2 -maxdepth 2 -type d \
+      -name "$converter_crate-$converter_version" -print -quit 2>/dev/null || true)
+  fi
 fi
-echo "Using $converter_crate v$converter_version from crates.io"
+echo "Using $converter_crate v$converter_version from $converter_origin"
 if [[ -z "$project_dir" || ! -f "$project_dir/Cargo.toml" ]]; then
   echo "Error: Cargo cached $converter_crate v$converter_version, but its manifest could not be located." >&2
   exit 1
@@ -155,6 +174,10 @@ for input in "$@"; do
   gzip -t "$json_path"
   if command -v jq >/dev/null 2>&1; then
     gzip -cd "$json_path" | jq -e 'type == "array" and length > 0' >/dev/null
+    if [[ -f "$parquet_dir/GPU_METRICS.parquet" && -f "$parquet_dir/TARGET_INFO_GPU_METRICS.parquet" ]]; then
+      gzip -cd "$json_path" | jq -e 'any(.[]; .ph == "C" and .cat == "gpu_metrics")' >/dev/null
+      echo "GPU Metrics counters: passed (Perfetto C events present)"
+    fi
   fi
   validate_perfetto_health "$json_path"
 
